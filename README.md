@@ -88,7 +88,7 @@ python evaluate.py
 This prints a Rank-1 accuracy table and writes `results.json` (also exposed via `GET /results`).
 
 ## Band AI Integration
-`band_integration.py` is currently a clearly marked placeholder module (`TODO`) for integrating with Band AI desktop (`band.ai`) once its local interface details are verified.
+[band_integration.py](band_integration.py) connects to the local Band AI CLI (`band daemon status` and `band room send`) when Band AI Desktop is installed and `BAND_CHAT_ID` is configured in `.env`. `POST /alert`, `POST /webhook`, and `POST /feedback` call `notify_band_ai()`, and `GET /health` reports live Band daemon and configuration status without simulating a connection.
 
 ## Tech Stack
 - **Memory:** Hindsight (`hindsight-client`)
@@ -102,4 +102,4 @@ If an engineering team's downtime costs \$150/minute and memory-backed triage sa
 ## Limitations
 - New Hindsight memories take ~30–60 seconds to become searchable in recall.
 - Outcome matching uses keyword/token overlap on recalled feedback memories; phrasing that is completely unrelated may not match without tags.
-- `band_integration.py` is a placeholder awaiting Band AI desktop API details.
+- `band_integration.py` requires `BAND_CHAT_ID` in `.env` (plus a running Band daemon) to deliver room notifications.

@@ -39,6 +39,24 @@ def test_sim_input_validation_rejects_unsupported_webhook():
     assert r.status_code == 400
 
 
+def test_sim_malformed_nested_webhooks_return_400_not_500():
+    bad_payloads = [
+        {"alerts": [{"labels": "not-a-dict", "annotations": ["bad"]}]},
+        {"event": {"data": {"service": "bad", "priority": 123, "details": ["bad"]}}},
+        {"messages": ["not-a-dict"]},
+        {"messages": [{"incident": "not-a-dict"}]},
+    ]
+    # Prometheus/PD with non-dict nested fields either safely stringify or return 400, never 500
+    for payload in bad_payloads:
+        if "messages" in payload:
+            r = client.post("/webhook", json=payload)
+            assert r.status_code == 400
+        else:
+            with patch("main.analyze_alert", return_value={"likely_cause": "ok", "ranked_fixes": [], "avoid": [], "confidence": "low"}):
+                r = client.post("/webhook", json=payload)
+                assert r.status_code in (200, 400)
+
+
 def test_sim_recall_failure_never_claims_memory_used():
     with patch("memory.is_hindsight_configured", return_value=False), \
          patch("agent.call_groq", return_value={
@@ -52,6 +70,8 @@ def test_sim_recall_failure_never_claims_memory_used():
         assert res["memory_status"] == "not_configured"
         assert res["memories_used"] == []
         assert len(res["ranked_fixes"]) == 2
+        for fix in res["ranked_fixes"]:
+            assert "Hindsight recall" not in fix["ranking_reason"]
 
 
 def test_sim_missing_groq_key_returns_clear_error():

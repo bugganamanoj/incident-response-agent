@@ -8,7 +8,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field, field_validator
 
 from agent import analyze_alert, analyze_alert_no_memory, check_groq_health
-from band_integration import get_band_status
+from band_integration import get_band_status, notify_band_ai
 from memory import (
     check_hindsight_health,
     close_client,
@@ -80,7 +80,13 @@ def health():
 def handle_alert(data: Alert):
     if not data.use_memory:
         return analyze_alert_no_memory(data.alert)
-    return analyze_alert(data.alert)
+    result = analyze_alert(data.alert)
+    result["band_notification"] = notify_band_ai("alert", {"alert": data.alert, "confidence": result.get("confidence")})
+    return result
+
+
+def _as_dict(val: Any) -> dict[str, Any]:
+    return val if isinstance(val, dict) else {}
 
 
 def webhook_to_alert_text(payload: dict[str, Any]) -> str:
@@ -93,26 +99,30 @@ def webhook_to_alert_text(payload: dict[str, Any]) -> str:
         first = payload["alerts"][0]
         if not isinstance(first, dict):
             raise HTTPException(status_code=400, detail="Invalid Prometheus alert entry.")
-        labels = first.get("labels") or payload.get("commonLabels") or {}
-        annotations = first.get("annotations") or payload.get("commonAnnotations") or {}
-        service = labels.get("service") or labels.get("job") or labels.get("alertname") or "unknown-service"
-        severity = labels.get("severity") or payload.get("status") or "unknown"
-        summary = annotations.get("summary") or annotations.get("description") or labels.get("alertname") or "Alert firing"
+        labels = _as_dict(first.get("labels")) or _as_dict(payload.get("commonLabels"))
+        annotations = _as_dict(first.get("annotations")) or _as_dict(payload.get("commonAnnotations"))
+        service = str(labels.get("service") or labels.get("job") or labels.get("alertname") or "unknown-service")
+        severity = str(labels.get("severity") or payload.get("status") or "unknown")
+        summary = str(annotations.get("summary") or annotations.get("description") or labels.get("alertname") or "Alert firing")
         label_str = ", ".join(f"{k}={v}" for k, v in labels.items() if k not in ("service", "severity"))
         text = f"[{severity}] {service}: {summary}"
-        if annotations.get("description") and annotations.get("description") != summary:
-            text += f" — {annotations['description']}"
+        desc = annotations.get("description")
+        if isinstance(desc, str) and desc and desc != summary:
+            text += f" — {desc}"
         if label_str:
             text += f" (labels: {label_str})"
         return text
 
     # PagerDuty v3 webhook format
-    if isinstance(payload.get("event"), dict) and isinstance(payload["event"].get("data"), dict):
-        data = payload["event"]["data"]
-        service = (data.get("service") or {}).get("summary") or "unknown-service"
-        severity = (data.get("priority") or {}).get("summary") or data.get("urgency") or "high"
-        summary = data.get("title") or "PagerDuty incident triggered"
-        details = data.get("details") or {}
+    event = _as_dict(payload.get("event"))
+    if isinstance(event.get("data"), dict):
+        data = event["data"]
+        svc_obj = _as_dict(data.get("service"))
+        pri_obj = _as_dict(data.get("priority"))
+        service = str(svc_obj.get("summary") or svc_obj.get("name") or "unknown-service")
+        severity = str(pri_obj.get("summary") or data.get("urgency") or "high")
+        summary = str(data.get("title") or "PagerDuty incident triggered")
+        details = _as_dict(data.get("details"))
         label_str = ", ".join(f"{k}={v}" for k, v in details.items())
         text = f"[{severity}] {service}: {summary}"
         if label_str:
@@ -121,11 +131,15 @@ def webhook_to_alert_text(payload: dict[str, Any]) -> str:
 
     # PagerDuty v2 webhook format
     if isinstance(payload.get("messages"), list) and payload["messages"]:
-        inc = payload["messages"][0].get("incident") or {}
-        service = (inc.get("service") or {}).get("name") or (inc.get("service") or {}).get("summary") or "unknown-service"
-        severity = inc.get("urgency") or "high"
-        summary = inc.get("title") or inc.get("summary") or "PagerDuty incident"
-        return f"[{severity}] {service}: {summary}"
+        first_msg = _as_dict(payload["messages"][0])
+        inc = _as_dict(first_msg.get("incident"))
+        if inc:
+            svc_obj = _as_dict(inc.get("service"))
+            service = str(svc_obj.get("name") or svc_obj.get("summary") or "unknown-service")
+            severity = str(inc.get("urgency") or "high")
+            summary = str(inc.get("title") or inc.get("summary") or "PagerDuty incident")
+            return f"[{severity}] {service}: {summary}"
+        raise HTTPException(status_code=400, detail="Invalid PagerDuty v2 message payload.")
 
     if isinstance(payload.get("alert"), str) and payload["alert"].strip():
         return payload["alert"].strip()
@@ -141,6 +155,7 @@ def handle_webhook(payload: dict[str, Any] = Body(...)):
     alert_text = webhook_to_alert_text(payload)
     result = analyze_alert(alert_text)
     result["parsed_alert"] = alert_text
+    result["band_notification"] = notify_band_ai("webhook", {"alert": alert_text, "confidence": result.get("confidence")})
     return result
 
 
@@ -156,7 +171,8 @@ def handle_feedback(data: Feedback):
             data.notes.strip(),
             service=data.service.strip(),
         )
-        return {"status": "saved", "message": "The agent will use this next time."}
+        band_res = notify_band_ai("feedback", {"alert": data.alert, "fix": data.fix, "worked": data.worked})
+        return {"status": "saved", "message": "The agent will use this next time.", "band_notification": band_res}
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"Could not save feedback to Hindsight: {e}")
 

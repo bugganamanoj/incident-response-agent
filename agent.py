@@ -249,7 +249,12 @@ def call_groq(alert: str, incidents: list[str], system_prompt: str = SYSTEM_PROM
     raise RuntimeError(f"Groq failed across models {MODELS}: {last_error}")
 
 
-def _score_and_rank_fixes(fixes: list, feedback_records: list[dict]) -> tuple[list[dict], str]:
+def _score_and_rank_fixes(
+    fixes: list,
+    feedback_records: list[dict],
+    recall_ok: bool = True,
+    has_memories: bool = True,
+) -> tuple[list[dict], str]:
     """Compute worked/failed counts from Hindsight feedback and re-rank fixes visibly."""
     enriched = []
     citing_notes = []
@@ -275,30 +280,35 @@ def _score_and_rank_fixes(fixes: list, feedback_records: list[dict]) -> tuple[li
         failed_count = 0
         matched_memories = []
 
-        for fb in feedback_records:
-            fb_toks = _tokens(fb["fix"])
-            if not step_toks or not fb_toks:
-                continue
-            overlap = len(step_toks & fb_toks) / max(1, min(len(step_toks), len(fb_toks)))
-            if overlap >= 0.4 or fb["fix"].lower() in step.lower() or step.lower() in fb["fix"].lower():
-                if fb["worked"]:
-                    worked_count += 1
-                else:
-                    failed_count += 1
-                matched_memories.append(fb["memory"])
+        if recall_ok:
+            for fb in feedback_records:
+                fb_toks = _tokens(fb["fix"])
+                if not step_toks or not fb_toks:
+                    continue
+                overlap = len(step_toks & fb_toks) / max(1, min(len(step_toks), len(fb_toks)))
+                if overlap >= 0.4 or fb["fix"].lower() in step.lower() or step.lower() in fb["fix"].lower():
+                    if fb["worked"]:
+                        worked_count += 1
+                    else:
+                        failed_count += 1
+                    matched_memories.append(fb["memory"])
 
         outcome_score = (worked_count * 2) - (failed_count * 3)
         base_relevance = len(fixes) - idx
         combined_score = outcome_score * 10 + base_relevance
 
-        if matched_memories:
+        if not recall_ok:
+            reason = "Ranked by AI SRE reasoning (Hindsight memory recall timed out or unavailable)"
+        elif matched_memories:
             reason = (
                 f"Outcome history: worked {worked_count}x, failed {failed_count}x "
                 f"(cited: {matched_memories[0][:110]}...)"
             )
             citing_notes.append(f"'{step[:50]}' ({worked_count} worked, {failed_count} failed)")
-        else:
+        elif has_memories:
             reason = "Ranked by Hindsight recall relevance (no prior engineer feedback on this step yet)"
+        else:
+            reason = "Ranked by AI SRE reasoning (no matching past incidents in memory)"
 
         item = dict(fix)
         item["worked_count"] = worked_count
@@ -311,10 +321,14 @@ def _score_and_rank_fixes(fixes: list, feedback_records: list[dict]) -> tuple[li
     for item in enriched:
         item.pop("_score", None)
 
-    if citing_notes:
+    if not recall_ok:
+        why_ranking = "Hindsight memory recall unavailable; ranked by AI SRE reasoning only."
+    elif citing_notes:
         why_ranking = "Adjusted by engineer feedback memories: " + "; ".join(citing_notes)
-    else:
+    elif has_memories:
         why_ranking = "Ordered by Hindsight semantic recall relevance (no direct fix feedback recorded yet)."
+    else:
+        why_ranking = "Ordered by AI SRE reasoning (no matching past incidents found)."
 
     return enriched, why_ranking
 
@@ -355,9 +369,14 @@ def analyze_alert(alert: str) -> dict:
             "error": str(e),
         }
 
-    ranked, why_ranking = _score_and_rank_fixes(briefing.get("ranked_fixes") or [], feedback_records)
+    ranked, why_ranking = _score_and_rank_fixes(
+        briefing.get("ranked_fixes") or [],
+        feedback_records if recall_ok else [],
+        recall_ok=recall_ok,
+        has_memories=bool(recall_ok and incidents),
+    )
     briefing["ranked_fixes"] = ranked
-    briefing["why_ranking"] = why_ranking if recall_ok else "Hindsight memory recall unavailable; ranked by AI SRE reasoning only."
+    briefing["why_ranking"] = why_ranking
     briefing["memories_used"] = incidents if recall_ok else []
     briefing["memory_used"] = bool(recall_ok and incidents)
     briefing["memory_status"] = recall_status.get("status", "unknown")
