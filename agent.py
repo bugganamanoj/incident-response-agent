@@ -11,6 +11,7 @@ from memory import recall_context
 load_dotenv()
 
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
+GROQ_MODELS_URL = "https://api.groq.com/openai/v1/models"
 MODELS = ["qwen/qwen3.8-27b", "openai/gpt-oss-20b", "openai/gpt-oss-120b"]
 GROQ_TIMEOUT = 30
 _GROQ_SESSION = requests.Session()
@@ -41,6 +42,19 @@ Reply with ONLY valid JSON in exactly this shape:
     {"step": "concrete actionable step", "runbook": "runbook or playbook name", "past_mttr": "~25 min", "based_on": "INC-xxx / Engineer feedback / AI SRE reasoning", "why": "exact technical reason why this fixes or isolates the issue"}
   ],
   "avoid": ["fixes that failed or only helped temporarily before"],
+  "confidence": "low | medium | high"
+}"""
+
+NO_MEMORY_SYSTEM_PROMPT = """You are an on-call incident response assistant.
+Given a new production alert, provide your best likely cause and ranked remediation steps.
+You only SUGGEST investigation/remediation steps; you never execute anything.
+Reply with ONLY valid JSON in exactly this shape:
+{
+  "likely_cause": "short explanation",
+  "ranked_fixes": [
+    {"step": "what to do", "runbook": "general playbook", "past_mttr": "N/A", "based_on": "general engineering knowledge", "why": "short reason"}
+  ],
+  "avoid": [],
   "confidence": "low | medium | high"
 }"""
 
@@ -88,9 +102,9 @@ def _parse_feedback_record(r) -> dict | None:
     return None
 
 
-def get_past_incidents(alert: str, limit: int = 12) -> tuple[list[str], list[dict]]:
-    """Recall incidents plus engineer feedback, deduplicate, and extract feedback outcomes."""
-    results = recall_context(alert)
+def get_past_incidents(alert: str, limit: int = 12) -> tuple[list[str], list[dict], dict]:
+    """Recall incidents plus engineer feedback, deduplicate, and return recall status."""
+    results, recall_status = recall_context(alert)
 
     seen, items, feedback_records = set(), [], []
     for r in results:
@@ -107,34 +121,80 @@ def get_past_incidents(alert: str, limit: int = 12) -> tuple[list[str], list[dic
             feedback_records.append(fb)
         if len(items) >= limit:
             break
-    return items, feedback_records
+    return items, feedback_records, recall_status
 
 
 def parse_json(text: str) -> dict:
     try:
-        return json.loads(text)
+        parsed = json.loads(text)
     except json.JSONDecodeError:
         match = re.search(r"\{.*\}", text, re.DOTALL)
-        if match:
-            return json.loads(match.group(0))
-        raise
+        if not match:
+            raise ValueError("LLM response did not contain valid JSON.")
+        parsed = json.loads(match.group(0))
+    if not isinstance(parsed, dict):
+        raise ValueError("LLM JSON response must be an object.")
+    return parsed
 
 
-NO_MEMORY_SYSTEM_PROMPT = """You are an on-call incident response assistant.
-Given a new production alert, provide your best likely cause and ranked remediation steps.
-You only SUGGEST investigation/remediation steps; you never execute anything.
-Reply with ONLY valid JSON in exactly this shape:
-{
-  "likely_cause": "short explanation",
-  "ranked_fixes": [
-    {"step": "what to do", "based_on": "general engineering knowledge", "why": "short reason"}
-  ],
-  "avoid": [],
-  "confidence": "low | medium | high"
-}"""
+def check_groq_health() -> dict:
+    """Verify Groq API key and check which configured MODELS are available."""
+    key = os.getenv("GROQ_API_KEY", "").strip()
+    if not key:
+        return {
+            "connected": False,
+            "status": "not_configured",
+            "available_models": [],
+            "configured_models": MODELS,
+            "error": "GROQ_API_KEY not set.",
+        }
+    try:
+        resp = _GROQ_SESSION.get(
+            GROQ_MODELS_URL,
+            headers={"Authorization": f"Bearer {key}"},
+            timeout=10,
+        )
+        if resp.status_code in (401, 403):
+            return {
+                "connected": False,
+                "status": "invalid_key",
+                "available_models": [],
+                "configured_models": MODELS,
+                "error": f"Invalid Groq API key (HTTP {resp.status_code}).",
+            }
+        resp.raise_for_status()
+        org_models = {m.get("id") for m in resp.json().get("data", []) if m.get("id")}
+        matched = [m for m in MODELS if m in org_models]
+        return {
+            "connected": bool(matched),
+            "status": "connected" if matched else "no_matching_models",
+            "available_models": matched,
+            "configured_models": MODELS,
+            "error": None if matched else "None of the configured MODELS are available on this Groq org.",
+        }
+    except requests.Timeout:
+        return {
+            "connected": False,
+            "status": "timeout",
+            "available_models": [],
+            "configured_models": MODELS,
+            "error": "Groq health check timed out.",
+        }
+    except Exception as e:
+        return {
+            "connected": False,
+            "status": "error",
+            "available_models": [],
+            "configured_models": MODELS,
+            "error": str(e),
+        }
 
 
 def call_groq(alert: str, incidents: list[str], system_prompt: str = SYSTEM_PROMPT) -> dict:
+    key = os.getenv("GROQ_API_KEY", "").strip()
+    if not key:
+        raise RuntimeError("GROQ_API_KEY is missing. Set it in .env.")
+
     if incidents:
         user_content = f"NEW ALERT:\n{alert}\n\nPAST INCIDENTS FROM MEMORY:\n" + "\n".join(f"- {t}" for t in incidents)
     else:
@@ -143,11 +203,11 @@ def call_groq(alert: str, incidents: list[str], system_prompt: str = SYSTEM_PROM
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": user_content},
     ]
-    headers = {"Authorization": f"Bearer {os.environ['GROQ_API_KEY']}"}
+    headers = {"Authorization": f"Bearer {key}"}
     last_error = None
 
     for model in MODELS:
-        for attempt in range(3):
+        for attempt in range(2):
             try:
                 resp = _GROQ_SESSION.post(
                     GROQ_URL,
@@ -155,30 +215,41 @@ def call_groq(alert: str, incidents: list[str], system_prompt: str = SYSTEM_PROM
                     json={"model": model, "messages": messages, "temperature": 0.2},
                     timeout=GROQ_TIMEOUT,
                 )
+                if resp.status_code in (401, 403):
+                    raise PermissionError(f"Invalid Groq API key (HTTP {resp.status_code}).")
                 resp.raise_for_status()
                 content = resp.json()["choices"][0]["message"]["content"]
                 parsed = parse_json(content)
-                parsed.setdefault("ranked_fixes", [])
-                parsed.setdefault("avoid", [])
-                parsed.setdefault("confidence", "low")
-                parsed.setdefault("likely_cause", "")
+                if not isinstance(parsed.get("ranked_fixes"), list):
+                    parsed["ranked_fixes"] = []
+                if not isinstance(parsed.get("avoid"), list):
+                    parsed["avoid"] = []
+                conf = str(parsed.get("confidence", "low")).lower().strip()
+                parsed["confidence"] = conf if conf in ("low", "medium", "high") else "low"
+                parsed["likely_cause"] = str(parsed.get("likely_cause") or "")
+                parsed["model_used"] = model
                 return parsed
+            except PermissionError:
+                raise
             except requests.HTTPError as e:
                 last_error = e
                 code = e.response.status_code if e.response is not None else 0
-                if code in (400, 401, 403, 404):
-                    break  # Non-transient client/model error: immediately try next model
+                if code in (400, 404):
+                    break
                 if code == 429 and e.response is not None and "per day" in e.response.text.lower():
-                    break  # Daily RPD exhausted: immediately fall back to next model
+                    break
+                time.sleep(attempt + 1)
+            except requests.Timeout as e:
+                last_error = f"Groq request timed out on {model}: {e}"
                 time.sleep(attempt + 1)
             except Exception as e:
                 last_error = e
                 time.sleep(attempt + 1)
 
-    raise RuntimeError(f"Groq failed after retries and fallback: {last_error}")
+    raise RuntimeError(f"Groq failed across models {MODELS}: {last_error}")
 
 
-def _score_and_rank_fixes(fixes: list[dict], feedback_records: list[dict]) -> tuple[list[dict], str]:
+def _score_and_rank_fixes(fixes: list, feedback_records: list[dict]) -> tuple[list[dict], str]:
     """Compute worked/failed counts from Hindsight feedback and re-rank fixes visibly."""
     enriched = []
     citing_notes = []
@@ -216,7 +287,6 @@ def _score_and_rank_fixes(fixes: list[dict], feedback_records: list[dict]) -> tu
                     failed_count += 1
                 matched_memories.append(fb["memory"])
 
-        # Combine outcome history with original recall/LLM rank
         outcome_score = (worked_count * 2) - (failed_count * 3)
         base_relevance = len(fixes) - idx
         combined_score = outcome_score * 10 + base_relevance
@@ -262,18 +332,23 @@ def analyze_alert_no_memory(alert: str) -> dict:
             "error": str(e),
         }
     briefing["memories_used"] = []
+    briefing["memory_used"] = False
+    briefing["memory_status"] = "disabled"
     briefing["why_ranking"] = "No memory used (baseline LLM only)."
     briefing["suggestion_only"] = True
     return briefing
 
 
 def analyze_alert(alert: str) -> dict:
-    incidents, feedback_records = get_past_incidents(alert)
+    incidents, feedback_records, recall_status = get_past_incidents(alert)
+    recall_ok = bool(recall_status.get("ok"))
+
     try:
-        briefing = call_groq(alert, incidents)
+        prompt = SYSTEM_PROMPT if recall_ok else NO_MEMORY_SYSTEM_PROMPT
+        briefing = call_groq(alert, incidents if recall_ok else [], system_prompt=prompt)
     except Exception as e:
         briefing = {
-            "likely_cause": "AI briefing unavailable, showing raw memories only",
+            "likely_cause": "AI briefing unavailable, showing recalled memories only" if incidents else "AI briefing unavailable",
             "ranked_fixes": [],
             "avoid": [],
             "confidence": "low",
@@ -282,7 +357,11 @@ def analyze_alert(alert: str) -> dict:
 
     ranked, why_ranking = _score_and_rank_fixes(briefing.get("ranked_fixes") or [], feedback_records)
     briefing["ranked_fixes"] = ranked
-    briefing["why_ranking"] = why_ranking
-    briefing["memories_used"] = incidents
+    briefing["why_ranking"] = why_ranking if recall_ok else "Hindsight memory recall unavailable; ranked by AI SRE reasoning only."
+    briefing["memories_used"] = incidents if recall_ok else []
+    briefing["memory_used"] = bool(recall_ok and incidents)
+    briefing["memory_status"] = recall_status.get("status", "unknown")
+    if not recall_ok and recall_status.get("error"):
+        briefing["memory_error"] = recall_status["error"]
     briefing["suggestion_only"] = True
     return briefing

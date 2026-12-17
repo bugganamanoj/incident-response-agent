@@ -5,10 +5,17 @@ from typing import Any
 
 from fastapi import Body, FastAPI, HTTPException
 from fastapi.responses import FileResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, field_validator
 
-from agent import analyze_alert, analyze_alert_no_memory
-from memory import close_client, reflect_patterns, store_feedback
+from agent import analyze_alert, analyze_alert_no_memory, check_groq_health
+from band_integration import get_band_status
+from memory import (
+    check_hindsight_health,
+    close_client,
+    is_hindsight_configured,
+    reflect_patterns,
+    store_feedback,
+)
 
 
 @asynccontextmanager
@@ -22,16 +29,32 @@ BASE = Path(__file__).parent
 
 
 class Alert(BaseModel):
-    alert: str
+    alert: str = Field(..., min_length=1, max_length=4000)
     use_memory: bool = True
+
+    @field_validator("alert")
+    @classmethod
+    def alert_not_blank(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("Alert text cannot be empty.")
+        return cleaned
 
 
 class Feedback(BaseModel):
-    alert: str
-    fix: str
+    alert: str = Field(..., min_length=1, max_length=4000)
+    fix: str = Field(..., min_length=1, max_length=2000)
     worked: bool
-    notes: str = ""
-    service: str = ""
+    notes: str = Field(default="", max_length=2000)
+    service: str = Field(default="", max_length=200)
+
+    @field_validator("alert", "fix")
+    @classmethod
+    def fields_not_blank(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("Field cannot be empty.")
+        return cleaned
 
 
 @app.get("/")
@@ -39,10 +62,22 @@ def home():
     return FileResponse(BASE / "index.html")
 
 
+@app.get("/health")
+def health():
+    hs = check_hindsight_health()
+    gq = check_groq_health()
+    bd = get_band_status()
+    overall = "ok" if (hs.get("connected") and gq.get("connected")) else "degraded"
+    return {
+        "status": overall,
+        "hindsight": hs,
+        "groq": gq,
+        "band": bd,
+    }
+
+
 @app.post("/alert")
 def handle_alert(data: Alert):
-    if not data.alert.strip():
-        raise HTTPException(status_code=400, detail="Alert text cannot be empty.")
     if not data.use_memory:
         return analyze_alert_no_memory(data.alert)
     return analyze_alert(data.alert)
@@ -50,9 +85,14 @@ def handle_alert(data: Alert):
 
 def webhook_to_alert_text(payload: dict[str, Any]) -> str:
     """Convert Prometheus Alertmanager or PagerDuty webhook JSON into alert text."""
+    if not isinstance(payload, dict) or not payload:
+        raise HTTPException(status_code=400, detail="Webhook payload must be a non-empty JSON object.")
+
     # Prometheus Alertmanager format
     if isinstance(payload.get("alerts"), list) and payload["alerts"]:
         first = payload["alerts"][0]
+        if not isinstance(first, dict):
+            raise HTTPException(status_code=400, detail="Invalid Prometheus alert entry.")
         labels = first.get("labels") or payload.get("commonLabels") or {}
         annotations = first.get("annotations") or payload.get("commonAnnotations") or {}
         service = labels.get("service") or labels.get("job") or labels.get("alertname") or "unknown-service"
@@ -90,7 +130,10 @@ def webhook_to_alert_text(payload: dict[str, Any]) -> str:
     if isinstance(payload.get("alert"), str) and payload["alert"].strip():
         return payload["alert"].strip()
 
-    raise HTTPException(status_code=400, detail="Unsupported webhook payload. Expected Prometheus Alertmanager or PagerDuty JSON.")
+    raise HTTPException(
+        status_code=400,
+        detail="Unsupported webhook payload. Expected Prometheus Alertmanager or PagerDuty JSON.",
+    )
 
 
 @app.post("/webhook")
@@ -103,10 +146,16 @@ def handle_webhook(payload: dict[str, Any] = Body(...)):
 
 @app.post("/feedback")
 def handle_feedback(data: Feedback):
-    if not data.alert.strip() or not data.fix.strip():
-        raise HTTPException(status_code=400, detail="Alert and fix cannot be empty.")
+    if not is_hindsight_configured():
+        raise HTTPException(status_code=503, detail="Hindsight API credentials are not configured.")
     try:
-        store_feedback(data.alert.strip(), data.fix.strip(), data.worked, data.notes.strip(), service=data.service.strip())
+        store_feedback(
+            data.alert,
+            data.fix,
+            data.worked,
+            data.notes.strip(),
+            service=data.service.strip(),
+        )
         return {"status": "saved", "message": "The agent will use this next time."}
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"Could not save feedback to Hindsight: {e}")
@@ -127,8 +176,8 @@ def get_results():
 
 @app.post("/reflect")
 def handle_reflect(data: Alert):
-    if not data.alert.strip():
-        raise HTTPException(status_code=400, detail="Query cannot be empty.")
+    if not is_hindsight_configured():
+        raise HTTPException(status_code=503, detail="Hindsight API credentials are not configured.")
     try:
         summary = reflect_patterns(
             f"Based on past incidents and engineer feedback, what are the recurring root causes, "

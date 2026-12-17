@@ -8,22 +8,60 @@ load_dotenv()
 BANK_ID = os.getenv("HINDSIGHT_BANK_ID", "incident-memory-v2")
 
 
+def is_hindsight_configured() -> bool:
+    """Return True when both HINDSIGHT_URL and HINDSIGHT_API_KEY are set."""
+    return bool(os.getenv("HINDSIGHT_URL", "").strip() and os.getenv("HINDSIGHT_API_KEY", "").strip())
+
+
 def _get_client() -> Hindsight:
-    return Hindsight(
-        base_url=os.environ["HINDSIGHT_URL"],
-        api_key=os.environ["HINDSIGHT_API_KEY"],
-        timeout=30.0,
-    )
+    url = os.getenv("HINDSIGHT_URL", "").strip()
+    key = os.getenv("HINDSIGHT_API_KEY", "").strip()
+    if not url or not key:
+        raise RuntimeError("Hindsight credentials missing (set HINDSIGHT_URL and HINDSIGHT_API_KEY in .env).")
+    return Hindsight(base_url=url, api_key=key, timeout=25.0)
 
 
 def close_client():
-    """Kept for compatibility; clients are now closed per call via context manager."""
+    """Kept for compatibility; clients are closed per call via context manager."""
     pass
 
 
 def _slug(value: str, max_len: int = 40) -> str:
     cleaned = re.sub(r"[^a-z0-9]+", "-", (value or "").lower()).strip("-")
     return cleaned[:max_len] or "general"
+
+
+def check_hindsight_health() -> dict:
+    """Verify live Hindsight connectivity and return the actual indexed memory count."""
+    if not is_hindsight_configured():
+        return {
+            "connected": False,
+            "status": "not_configured",
+            "bank_id": BANK_ID,
+            "indexed_count": None,
+            "error": "HINDSIGHT_URL or HINDSIGHT_API_KEY not set.",
+        }
+    try:
+        with _get_client() as c:
+            res = c.list_memories(bank_id=BANK_ID, limit=1)
+            total = getattr(res, "total", None)
+            if total is None:
+                total = len(getattr(res, "items", []) or [])
+        return {
+            "connected": True,
+            "status": "connected",
+            "bank_id": BANK_ID,
+            "indexed_count": int(total),
+            "error": None,
+        }
+    except Exception as e:
+        return {
+            "connected": False,
+            "status": "error",
+            "bank_id": BANK_ID,
+            "indexed_count": None,
+            "error": str(e),
+        }
 
 
 def store_incident(text: str, service: str = "", incident_id: str = ""):
@@ -56,19 +94,20 @@ def recall_similar(query: str, tags: list[str] | None = None, tags_match: str = 
         return c.recall(**kwargs)
 
 
-def recall_context(alert: str) -> list:
-    """Recall similar incidents and engineer feedback in a single fast Hindsight call."""
-    with _get_client() as c:
-        try:
-            return list(
-                c.recall(
-                    bank_id=BANK_ID,
-                    query=f"{alert} | engineer feedback worked failed",
-                    max_tokens=2048,
-                ).results
+def recall_context(alert: str) -> tuple[list, dict]:
+    """Recall similar incidents and feedback, returning (results, status_dict)."""
+    if not is_hindsight_configured():
+        return [], {"ok": False, "status": "not_configured", "error": "Hindsight API credentials not configured."}
+    try:
+        with _get_client() as c:
+            res = c.recall(
+                bank_id=BANK_ID,
+                query=f"{alert} | engineer feedback worked failed",
+                max_tokens=2048,
             )
-        except Exception:
-            return []
+            return list(getattr(res, "results", []) or []), {"ok": True, "status": "connected", "error": None}
+    except Exception as e:
+        return [], {"ok": False, "status": "error", "error": str(e)}
 
 
 def reflect_patterns(query: str) -> str:

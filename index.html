@@ -49,9 +49,10 @@
 <div class="wrap">
   <h1>Incident Response Agent</h1>
   <div class="sub">Recalls past incidents, root causes, and which runbooks worked—so every minute counts when production is down.</div>
-  <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:16px">
-    <span class="badge high" style="font-weight:500">Hindsight Memory: retain · recall · reflect</span>
-    <span class="badge medium" style="font-weight:500">50 Post-Mortems Indexed</span>
+  <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:16px" id="healthBar">
+    <span class="badge medium" id="hsBadge" style="font-weight:500">Hindsight: checking...</span>
+    <span class="badge medium" id="gqBadge" style="font-weight:500">Groq: checking...</span>
+    <span class="badge" id="bdBadge" style="background:#16202a;border:1px solid var(--line);color:var(--muted);font-weight:500">Band AI: checking...</span>
     <span class="badge" style="background:#16202a;border:1px solid var(--line);color:var(--muted);font-weight:500">Suggestion-only · Never executes commands</span>
   </div>
 
@@ -201,12 +202,48 @@ $("presetSelect").onchange = () => {
 
 const DEMO_ALERT = "Orders service returning 5xx errors, Postgres connection slots maxed out";
 
+async function loadHealth() {
+  try {
+    const r = await fetch("/health");
+    const h = await r.json();
+    const hs = h.hindsight || {};
+    const gq = h.groq || {};
+    const bd = h.band || {};
+
+    $("hsBadge").textContent = hs.connected
+      ? ("Hindsight: Connected (" + (hs.indexed_count ?? "?") + " memories)")
+      : ("Hindsight: " + (hs.status || "disconnected"));
+    $("hsBadge").className = "badge " + (hs.connected ? "high" : "low");
+
+    $("gqBadge").textContent = gq.connected
+      ? ("Groq: Connected (" + ((gq.available_models || [])[0] || "ready") + ")")
+      : ("Groq: " + (gq.status || "disconnected"));
+    $("gqBadge").className = "badge " + (gq.connected ? "high" : "low");
+
+    $("bdBadge").textContent = bd.configured
+      ? "Band AI: Connected"
+      : (bd.daemon_running ? "Band AI: Daemon running (room not configured)" : "Band AI: " + (bd.status || "not configured"));
+  } catch (e) {
+    $("hsBadge").textContent = "Hindsight: unreachable";
+    $("hsBadge").className = "badge low";
+    $("gqBadge").textContent = "Groq: unreachable";
+    $("gqBadge").className = "badge low";
+  }
+}
+loadHealth();
+
+function setBusy(busy, message) {
+  $("go").disabled = busy;
+  $("demoBtn").disabled = busy;
+  $("promBtn").disabled = busy;
+  $("pdBtn").disabled = busy;
+  if (message !== undefined) $("status").textContent = message;
+}
+
 $("demoBtn").onclick = async () => {
   $("alert").value = DEMO_ALERT;
   currentAlert = DEMO_ALERT;
-  $("go").disabled = true;
-  $("demoBtn").disabled = true;
-  $("status").textContent = "Running Before (No Memory) vs After (Hindsight Memory)...";
+  setBusy(true, "Running Before (No Memory) vs After (Hindsight Memory)...");
   try {
     const [beforeResp, afterResp] = await Promise.all([
       fetch("/alert", {
@@ -233,17 +270,18 @@ $("demoBtn").onclick = async () => {
   } catch (e) {
     $("status").innerHTML = '<span class="err">' + esc(e.message) + '</span>';
   }
-  $("go").disabled = false;
-  $("demoBtn").disabled = false;
+  setBusy(false);
 };
 
 $("go").onclick = async () => {
   const alert = $("alert").value.trim();
-  if (!alert) return;
+  if (!alert) {
+    $("status").innerHTML = '<span class="err">Please enter or select an alert first.</span>';
+    return;
+  }
   currentAlert = alert;
   $("compareCard").style.display = "none";
-  $("go").disabled = true;
-  $("status").textContent = "Recalling memories and thinking...";
+  setBusy(true, "Recalling memories and thinking...");
   try {
     const r = await fetch("/alert", {
       method: "POST",
@@ -259,19 +297,22 @@ $("go").onclick = async () => {
   } catch (e) {
     $("status").innerHTML = '<span class="err">' + esc(e.message) + '</span>';
   }
-  $("go").disabled = false;
+  setBusy(false);
 };
 
 async function runWebhookDemo(kind, payload) {
   $("compareCard").style.display = "none";
-  $("status").textContent = "Ingesting " + kind + " webhook -> Hindsight recall...";
+  setBusy(true, "Ingesting " + kind + " webhook -> Hindsight recall...");
   try {
     const r = await fetch("/webhook", {
       method: "POST",
       headers: {"Content-Type": "application/json"},
       body: JSON.stringify(payload)
     });
-    if (!r.ok) throw new Error("Webhook error " + r.status);
+    if (!r.ok) {
+      const errBody = await r.json().catch(() => ({}));
+      throw new Error(errBody.detail || ("Webhook error " + r.status));
+    }
     const data = await r.json();
     currentAlert = data.parsed_alert || "";
     $("alert").value = currentAlert;
@@ -280,6 +321,7 @@ async function runWebhookDemo(kind, payload) {
   } catch (e) {
     $("status").innerHTML = '<span class="err">' + esc(e.message) + '</span>';
   }
+  setBusy(false);
 }
 
 $("promBtn").onclick = () => runWebhookDemo("Prometheus Alertmanager", {
@@ -370,7 +412,13 @@ function render(d) {
   const avoid = d.avoid || [];
   $("avoidCard").classList.toggle("hidden", !avoid.length);
   $("avoid").innerHTML = avoid.map(a => "<li>" + esc(a) + "</li>").join("");
-  $("mem").innerHTML = (d.memories_used || []).map(m => "<li>" + esc(m) + "</li>").join("");
+  if (d.memory_status && d.memory_status !== "connected" && d.memory_status !== "disabled") {
+    $("mem").innerHTML = '<li class="err">Memory recall unavailable (' + esc(d.memory_error || d.memory_status) + '). Showing AI reasoning without memory.</li>';
+  } else if (!(d.memories_used || []).length) {
+    $("mem").innerHTML = '<li>No matching memories recalled.</li>';
+  } else {
+    $("mem").innerHTML = (d.memories_used || []).map(m => "<li>" + esc(m) + "</li>").join("");
+  }
   $("reflectOut").classList.add("hidden");
   $("reflectOut").textContent = "";
 }

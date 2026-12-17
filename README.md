@@ -37,8 +37,9 @@ This project uses all three Hindsight primitives:
 - **With Hindsight memory:** Recalls `INC-102` and engineer feedback showing that increasing the pool size **failed** for `orders-service` (it was an unclosed session leak), puts pool increase in **Avoid**, and ranks *"Patch the unclosed DB session leak and redeploy"* #1.
 
 ## Setup
-1. Install Python 3.11+ (tested on Python 3.15) and dependencies:
+1. Install Python 3.11+ (tested on Python 3.15), create a virtual environment, and install dependencies:
    ```bash
+   python -m venv .venv
    pip install -r requirements.txt
    ```
 2. Copy `.env.example` to `.env` and fill in your keys:
@@ -56,7 +57,13 @@ This project uses all three Hindsight primitives:
    ```bash
    python -m uvicorn main:app --port 8080
    ```
-5. Open `http://127.0.0.1:8080/`
+5. Open `http://127.0.0.1:8080/` (check `GET /health` for live Hindsight, Groq, and Band AI status).
+
+## Testing
+Run simulated unit tests and live API tests (live tests use `.env` credentials without deleting or resetting existing memories):
+```bash
+pytest -v
+```
 
 ## Real Alert Webhooks (`POST /webhook`)
 Send a Prometheus Alertmanager payload:
