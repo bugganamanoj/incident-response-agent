@@ -1,6 +1,8 @@
 from fastapi import FastAPI
 from pydantic import BaseModel
 
+from agent import analyze_alert
+
 app = FastAPI(title="Incident Response Agent")
 
 
@@ -10,4 +12,4 @@ class Alert(BaseModel):
 
 @app.post("/alert")
 def handle_alert(data: Alert):
-    return {"received": data.alert, "message": "Agent not built yet"}
+    return analyze_alert(data.alert)
