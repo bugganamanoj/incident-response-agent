@@ -1,0 +1,21 @@
+{
+  "event": {
+    "id": "01FD9K2M3N4P5Q6R",
+    "event_type": "incident.triggered",
+    "data": {
+      "title": "Checkout API returning 500 errors, database CPU at 98%",
+      "urgency": "high",
+      "service": {
+        "summary": "checkout-api"
+      },
+      "priority": {
+        "summary": "P1"
+      },
+      "details": {
+        "env": "production",
+        "region": "ap-south-1",
+        "db_instance": "checkout-pg-primary"
+      }
+    }
+  }
+}

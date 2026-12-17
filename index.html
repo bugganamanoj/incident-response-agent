@@ -48,15 +48,44 @@
 <body>
 <div class="wrap">
   <h1>Incident Response Agent</h1>
-  <div class="sub">An on-call assistant that remembers every past incident and learns from your feedback.</div>
+  <div class="sub">Recalls past incidents, root causes, and which runbooks worked—so every minute counts when production is down.</div>
+  <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:16px">
+    <span class="badge high" style="font-weight:500">Hindsight Memory: retain · recall · reflect</span>
+    <span class="badge medium" style="font-weight:500">50 Post-Mortems Indexed</span>
+    <span class="badge" style="background:#16202a;border:1px solid var(--line);color:var(--muted);font-weight:500">Suggestion-only · Never executes commands</span>
+  </div>
 
   <div class="card">
-    <textarea id="alert" placeholder="Paste an alert, e.g. Checkout API returning 500 errors, database CPU at 98%"></textarea>
-    <div style="margin-top:10px">
-      <button class="primary" id="go">Analyze alert</button>
-      <span id="status" class="sub" style="margin-left:10px"></span>
+    <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:10px">
+      <label class="sub" style="margin:0;font-size:13px" for="presetSelect">Built-in incident scenarios:</label>
+      <select id="presetSelect" style="flex:1;min-width:240px;background:var(--bg);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:7px 10px;font:inherit">
+        <option value="">-- Select a production alert scenario --</option>
+      </select>
     </div>
-    <div class="examples" id="examples"></div>
+    <textarea id="alert" placeholder="Paste any production alert or pick a built-in scenario above..."></textarea>
+    <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+      <button class="primary" id="go">Analyze alert</button>
+      <button id="demoBtn" title="Compare Without Memory vs With Hindsight Memory">Demo mode (Before / After)</button>
+      <button id="promBtn" title="Simulate a Prometheus Alertmanager webhook">Prometheus Webhook</button>
+      <button id="pdBtn" title="Simulate a PagerDuty v3 webhook">PagerDuty Webhook</button>
+      <span id="status" class="sub" style="margin:0 0 0 6px"></span>
+    </div>
+  </div>
+
+  <div class="card" id="compareCard" style="display:none">
+    <h2>Demo Mode: Before vs After Hindsight Memory</h2>
+    <div class="grid" style="grid-template-columns:1fr 1fr">
+      <div style="border:1px solid var(--line);border-radius:8px;padding:12px">
+        <div class="badge low" style="margin-bottom:8px">Before: Groq (No Memory)</div>
+        <div id="beforeCause" class="sub" style="margin-bottom:8px"></div>
+        <div id="beforeFix" style="font-weight:600"></div>
+      </div>
+      <div style="border:1px solid var(--line);border-radius:8px;padding:12px">
+        <div class="badge high" style="margin-bottom:8px">After: With Hindsight Memory</div>
+        <div id="afterCause" class="sub" style="margin-bottom:8px"></div>
+        <div id="afterFix" style="font-weight:600"></div>
+      </div>
+    </div>
   </div>
 
   <div id="result" class="hidden">
@@ -65,9 +94,11 @@
         <div class="card">
           <h2>Likely cause <span id="conf" class="badge"></span></h2>
           <div id="cause"></div>
+          <div id="errorBanner" class="err hidden" style="margin-top:8px"></div>
         </div>
         <div class="card">
           <h2>Suggested fixes (ranked)</h2>
+          <div id="whyRanking" class="sub" style="font-size:13px;margin-bottom:10px"></div>
           <div id="fixes"></div>
         </div>
         <div class="card" id="avoidCard">
@@ -77,6 +108,8 @@
       </div>
       <div class="card">
         <h2>Memories recalled</h2>
+        <button id="reflectBtn" style="margin-bottom:10px;font-size:13px">Synthesize lessons (Hindsight Reflect)</button>
+        <div id="reflectOut" class="sub hidden" style="font-size:13px;border:1px solid var(--line);border-radius:8px;padding:10px;margin-bottom:10px;color:var(--text)"></div>
         <ul class="mem" id="mem"></ul>
       </div>
     </div>
@@ -84,38 +117,143 @@
 </div>
 
 <script>
-const EXAMPLES = [
-  "Checkout API returning 500 errors, database CPU at 98%",
-  "Orders service throwing 500s, database connections maxed out",
-  "Users see browser security warnings on our website",
-  "Pods keep restarting with OOMKilled"
+const PRESET_GROUPS = [
+  {
+    group: "Databases & Storage",
+    items: [
+      "Checkout API returning 500 errors, database CPU at 98%",
+      "Orders service throwing 500s, database connections maxed out",
+      "Database replication lag above 120 seconds, read replicas serving stale data",
+      "Postgres disk usage at 94%, WAL archive directory growing rapidly",
+      "Intermittent database deadlock errors (40P01) during checkout",
+      "Redis OOM command not allowed when used memory > maxmemory",
+      "Elasticsearch cluster status RED, search queries returning 503"
+    ]
+  },
+  {
+    group: "Kubernetes & Compute",
+    items: [
+      "Pods keep restarting with OOMKilled",
+      "Inventory service pods stuck in CrashLoopBackOff after deploy",
+      "Pricing API p99 latency >3s despite CPU below 40%",
+      "Analytics pods OOMKilled with java.lang.OutOfMemoryError: Java heap space",
+      "Pods being evicted with Evicted: The node was low on resource: ephemeral-storage",
+      "Traffic spike caused 503s for 6 minutes before new pods became ready"
+    ]
+  },
+  {
+    group: "Networking, Edge & Gateways",
+    items: [
+      "Users see browser security warnings on our website",
+      "Intermittent 'host not found' errors between services",
+      "502 Bad Gateway errors on all mobile app endpoints",
+      "Frontend API calls failing with CORS preflight 403/blocked errors",
+      "Users seeing blank white page after frontend deploy",
+      "Requests failing with 431 Request Header Fields Too Large",
+      "Live dashboard WebSocket connections dropping every 60 seconds"
+    ]
+  },
+  {
+    group: "Queues, Auth & Third-Party APIs",
+    items: [
+      "Payment provider returning 429 rate limit errors",
+      "Order confirmation emails delayed, consumer lag above 500k",
+      "Kafka consumer group stuck in continuous Rebalancing state",
+      "Publishers blocked, RabbitMQ high memory watermark alarm triggered",
+      "Users randomly logged out, JWT validation errors spiking",
+      "OAuth login failing with invalid_grant / refresh token errors",
+      "S3 uploads failing with 403 RequestTimeTooSkewed",
+      "Sudden 5xx spike when downstream fraud-service slowed down"
+    ]
+  },
+  {
+    group: "Novel / Unseen (AI SRE Reasoning)",
+    items: [
+      "Kubernetes ingress returning HTTP 499 client closed request during large file uploads",
+      "gRPC service returning DEADLINE_EXCEEDED only on cross-AZ calls after MTU change"
+    ]
+  }
 ];
+
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"']/g,
   c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 
 let currentAlert = "";
 
-EXAMPLES.forEach(t => {
-  const b = document.createElement("button");
-  b.textContent = t;
-  b.onclick = () => { $("alert").value = t; };
-  $("examples").appendChild(b);
+PRESET_GROUPS.forEach(g => {
+  const og = document.createElement("optgroup");
+  og.label = g.group;
+  g.items.forEach(text => {
+    const opt = document.createElement("option");
+    opt.value = text;
+    opt.textContent = text;
+    og.appendChild(opt);
+  });
+  $("presetSelect").appendChild(og);
 });
+$("presetSelect").onchange = () => {
+  if ($("presetSelect").value) {
+    $("alert").value = $("presetSelect").value;
+    $("alert").focus();
+  }
+};
+
+const DEMO_ALERT = "Orders service returning 5xx errors, Postgres connection slots maxed out";
+
+$("demoBtn").onclick = async () => {
+  $("alert").value = DEMO_ALERT;
+  currentAlert = DEMO_ALERT;
+  $("go").disabled = true;
+  $("demoBtn").disabled = true;
+  $("status").textContent = "Running Before (No Memory) vs After (Hindsight Memory)...";
+  try {
+    const [beforeResp, afterResp] = await Promise.all([
+      fetch("/alert", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({alert: DEMO_ALERT, use_memory: false})
+      }),
+      fetch("/alert", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({alert: DEMO_ALERT, use_memory: true})
+      })
+    ]);
+    if (!beforeResp.ok || !afterResp.ok) throw new Error("Demo request failed");
+    const beforeData = await beforeResp.json();
+    const afterData = await afterResp.json();
+    $("beforeCause").textContent = beforeData.likely_cause || "";
+    $("beforeFix").textContent = "Top-1 fix: " + ((beforeData.ranked_fixes && beforeData.ranked_fixes[0] && beforeData.ranked_fixes[0].step) || "None");
+    $("afterCause").textContent = afterData.likely_cause || "";
+    $("afterFix").textContent = "Top-1 fix: " + ((afterData.ranked_fixes && afterData.ranked_fixes[0] && afterData.ranked_fixes[0].step) || "None");
+    $("compareCard").style.display = "block";
+    render(afterData);
+    $("status").textContent = "";
+  } catch (e) {
+    $("status").innerHTML = '<span class="err">' + esc(e.message) + '</span>';
+  }
+  $("go").disabled = false;
+  $("demoBtn").disabled = false;
+};
 
 $("go").onclick = async () => {
   const alert = $("alert").value.trim();
   if (!alert) return;
   currentAlert = alert;
+  $("compareCard").style.display = "none";
   $("go").disabled = true;
   $("status").textContent = "Recalling memories and thinking...";
   try {
     const r = await fetch("/alert", {
       method: "POST",
       headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({alert})
+      body: JSON.stringify({alert, use_memory: true})
     });
-    if (!r.ok) throw new Error("Server error " + r.status);
+    if (!r.ok) {
+      const errBody = await r.json().catch(() => ({}));
+      throw new Error(errBody.detail || ("Server error " + r.status));
+    }
     render(await r.json());
     $("status").textContent = "";
   } catch (e) {
@@ -124,19 +262,76 @@ $("go").onclick = async () => {
   $("go").disabled = false;
 };
 
+async function runWebhookDemo(kind, payload) {
+  $("compareCard").style.display = "none";
+  $("status").textContent = "Ingesting " + kind + " webhook -> Hindsight recall...";
+  try {
+    const r = await fetch("/webhook", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(payload)
+    });
+    if (!r.ok) throw new Error("Webhook error " + r.status);
+    const data = await r.json();
+    currentAlert = data.parsed_alert || "";
+    $("alert").value = currentAlert;
+    render(data);
+    $("status").textContent = "Processed " + kind + " webhook.";
+  } catch (e) {
+    $("status").innerHTML = '<span class="err">' + esc(e.message) + '</span>';
+  }
+}
+
+$("promBtn").onclick = () => runWebhookDemo("Prometheus Alertmanager", {
+  receiver: "incident-response-agent",
+  status: "firing",
+  alerts: [{
+    status: "firing",
+    labels: { alertname: "HighErrorRate5xx", service: "orders-service", severity: "critical", env: "production" },
+    annotations: { summary: "Orders service 5xx error rate above 25%, database connections maxed out" }
+  }]
+});
+
+$("pdBtn").onclick = () => runWebhookDemo("PagerDuty v3", {
+  event: {
+    event_type: "incident.triggered",
+    data: {
+      title: "Checkout API returning 500 errors, database CPU at 98%",
+      urgency: "high",
+      service: { summary: "checkout-api" },
+      priority: { summary: "P1" },
+      details: { env: "production", region: "ap-south-1" }
+    }
+  }
+});
+
 function render(d) {
   $("result").classList.remove("hidden");
   $("cause").textContent = d.likely_cause || "";
+  if (d.error) {
+    $("errorBanner").textContent = "Warning: " + d.error;
+    $("errorBanner").classList.remove("hidden");
+  } else {
+    $("errorBanner").classList.add("hidden");
+  }
   const conf = (d.confidence || "low").toLowerCase().split(" ")[0];
   $("conf").textContent = conf + " confidence";
   $("conf").className = "badge " + (["high","medium","low"].includes(conf) ? conf : "low");
+  $("whyRanking").textContent = d.why_ranking ? ("Why this ranking: " + d.why_ranking) : "";
 
   $("fixes").innerHTML = "";
   (d.ranked_fixes || []).forEach((f, i) => {
     const div = document.createElement("div");
     div.className = "fix";
+    const w = f.worked_count ?? 0;
+    const fl = f.failed_count ?? 0;
     div.innerHTML =
       '<div class="step">' + (i + 1) + '. ' + esc(f.step) + '</div>' +
+      '<div class="meta">Runbook: <strong>' + esc(f.runbook || "General SRE Playbook") + '</strong>' +
+        (f.past_mttr && f.past_mttr !== "N/A" ? ' · Past resolution: ' + esc(f.past_mttr) : '') +
+      '</div>' +
+      '<div class="meta">Outcome history: <span class="worked">worked ' + w + ' times</span>, <span class="failed">failed ' + fl + ' times</span></div>' +
+      '<div class="meta">Why this ranking: ' + esc(f.ranking_reason || f.why) + '</div>' +
       '<div class="meta">Why: ' + esc(f.why) + '</div>' +
       '<div class="meta">Source: ' + esc(f.based_on) + '</div>' +
       '<div class="actions">' +
@@ -156,9 +351,13 @@ function render(d) {
           body: JSON.stringify({alert: currentAlert, fix: f.step, worked, notes: notes.value})
         });
         if (!r.ok) throw new Error();
+        const wSpan = div.querySelector(".worked");
+        const fSpan = div.querySelector(".failed");
+        if (worked && wSpan) wSpan.textContent = "worked " + (parseInt(wSpan.textContent.replace(/\D/g, ""), 10) + 1) + " times";
+        if (!worked && fSpan) fSpan.textContent = "failed " + (parseInt(fSpan.textContent.replace(/\D/g, ""), 10) + 1) + " times";
         msg.innerHTML = worked
-          ? '<span class="worked">Saved: marked as worked</span>'
-          : '<span class="failed">Saved: marked as failed</span>';
+          ? '<span class="worked">Saved to Hindsight: marked as worked</span>'
+          : '<span class="failed">Saved to Hindsight: marked as failed</span>';
       } catch (e) { msg.innerHTML = '<span class="err">Could not save</span>'; }
     };
     div.querySelector(".ok").onclick = () => send(true);
@@ -172,7 +371,32 @@ function render(d) {
   $("avoidCard").classList.toggle("hidden", !avoid.length);
   $("avoid").innerHTML = avoid.map(a => "<li>" + esc(a) + "</li>").join("");
   $("mem").innerHTML = (d.memories_used || []).map(m => "<li>" + esc(m) + "</li>").join("");
+  $("reflectOut").classList.add("hidden");
+  $("reflectOut").textContent = "";
 }
+
+$("reflectBtn").onclick = async () => {
+  if (!currentAlert) return;
+  $("reflectBtn").disabled = true;
+  $("reflectOut").classList.remove("hidden");
+  $("reflectOut").textContent = "Synthesizing cross-incident lessons with Hindsight Reflect...";
+  try {
+    const r = await fetch("/reflect", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({alert: currentAlert})
+    });
+    if (!r.ok) {
+      const errBody = await r.json().catch(() => ({}));
+      throw new Error(errBody.detail || ("Server error " + r.status));
+    }
+    const data = await r.json();
+    $("reflectOut").textContent = data.reflection || "No reflection returned.";
+  } catch (e) {
+    $("reflectOut").innerHTML = '<span class="err">' + esc(e.message) + '</span>';
+  }
+  $("reflectBtn").disabled = false;
+};
 </script>
 </body>
 </html>

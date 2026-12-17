@@ -1,0 +1,130 @@
+{
+  "timestamp": "2026-12-17T05:31:18.465716+00:00",
+  "total_alerts": 10,
+  "conditions": {
+    "no_memory": {
+      "rank_1_correct": 1,
+      "accuracy_pct": 10.0
+    },
+    "seeded_memory": {
+      "rank_1_correct": 9,
+      "accuracy_pct": 90.0
+    },
+    "after_feedback": {
+      "rank_1_correct": 8,
+      "accuracy_pct": 80.0
+    }
+  },
+  "per_alert": [
+    {
+      "id": "checkout-pool",
+      "alert": "Customers failing at checkout with HTTP 502/503, app logs show DB connection acquisition timeout",
+      "expected": "Increase DB connection pool size to 50 and restart checkout-api",
+      "no_memory_top1": "Verify database health (CPU, memory, connection count, latency) via monitoring dashboards or `SHOW PROCESSLIST`/`pg_stat_activity`",
+      "no_memory_pass": false,
+      "seeded_top1": "Increase the checkout API DB connection pool size (e.g., from 20 to 50) and restart the checkout\u2011api service.",
+      "seeded_pass": true,
+      "after_feedback_top1": "Increase the checkout API database connection pool size (e.g., from 20 to 50) and restart the checkout\u2011api service",
+      "after_feedback_pass": true
+    },
+    {
+      "id": "orders-bad-deploy",
+      "alert": "Order placement hanging and timing out right after pushing a new build",
+      "expected": "Roll back orders-service to v2.13 and add the missing DB index",
+      "no_memory_top1": "Check the order service logs and tracing for errors or long\u2011running calls at the time of the timeout.",
+      "no_memory_pass": false,
+      "seeded_top1": "Roll back the orders-service to the previous stable version (v2.13) to immediately restore functionality.",
+      "seeded_pass": true,
+      "after_feedback_top1": "Audit the orders-service code for unclosed DB sessions, patch any leaks, and redeploy.",
+      "after_feedback_pass": false
+    },
+    {
+      "id": "orders-conn-leak",
+      "alert": "Orders backend dropping requests and saturating all Postgres connection slots",
+      "expected": "Patch the unclosed DB session leak and redeploy orders-service",
+      "no_memory_top1": "Check the connection pool metrics (e.g., pool size, wait queue length) and compare against recent traffic patterns.",
+      "no_memory_pass": false,
+      "seeded_top1": "Search the latest deployment for unclosed DB sessions (e.g., in the refund handler) and patch the leak, then redeploy the orders service.",
+      "seeded_pass": true,
+      "after_feedback_top1": "Patch the code to ensure all DB sessions are properly closed (e.g., fix the refund handler) and redeploy the orders-service.",
+      "after_feedback_pass": true
+    },
+    {
+      "id": "gateway-tls",
+      "alert": "Edge proxy rejecting TLS connections, browsers showing expired security warning",
+      "expected": "Renew TLS certificate, reload web-gateway, and fix renewal cron permissions",
+      "no_memory_top1": "Check the certificate details served by the edge proxy (expiration date, subject, chain).",
+      "no_memory_pass": false,
+      "seeded_top1": "Manually renew the TLS certificate for the edge proxy and reload/restart the proxy service.",
+      "seeded_pass": true,
+      "after_feedback_top1": "Manually renew the TLS certificate for the edge proxy and reload/restart the proxy service.",
+      "after_feedback_pass": true
+    },
+    {
+      "id": "log-disk-full",
+      "alert": "Logging host filesystem almost full, alerts firing for /var/log",
+      "expected": "Delete logs older than 7 days, switch log level to INFO, enable daily rotation",
+      "no_memory_top1": "Check current disk usage with `df -h /var/log` and list large files using `du -sh /var/log/* | sort -h`.",
+      "no_memory_pass": false,
+      "seeded_top1": "Prune logs older than 7 days",
+      "seeded_pass": false,
+      "after_feedback_top1": "Delete logs older than 7 days to immediately free space.",
+      "after_feedback_pass": true
+    },
+    {
+      "id": "rec-oom",
+      "alert": "Recommendation workers keep crashing with exit code 137 as RAM grows",
+      "expected": "Roll back release and add a cache size limit",
+      "no_memory_top1": "Inspect the worker logs and system OOM logs to confirm the process is being terminated by the OOM killer.",
+      "no_memory_pass": false,
+      "seeded_top1": "Roll back the recommendation\u2011service to the previous release that did not contain the unbounded cache.",
+      "seeded_pass": true,
+      "after_feedback_top1": "Roll back the recommendation\u2011service to the previous stable release.",
+      "after_feedback_pass": true
+    },
+    {
+      "id": "dns-overload",
+      "alert": "Microservices intermittently failing to resolve internal service hostnames",
+      "expected": "Enable DNS caching in the client library and scale resolver to 3 replicas",
+      "no_memory_top1": "Check the health and logs of the internal DNS service (e.g., CoreDNS, Consul, etcd) for errors or spikes in latency.",
+      "no_memory_pass": false,
+      "seeded_top1": "Enable client-side DNS caching and scale the internal DNS resolver to at least 3 replicas",
+      "seeded_pass": true,
+      "after_feedback_top1": "Deploy a node\u2011local DNS cache daemonset to cache queries on each node",
+      "after_feedback_pass": true
+    },
+    {
+      "id": "payments-429",
+      "alert": "Payment gateway throttling our requests with Too Many Requests errors",
+      "expected": "Enable exponential backoff with jitter and cap retries at 3",
+      "no_memory_top1": "Implement exponential backoff with jitter for all payment\u2011gateway calls and respect the Retry\u2011After header if present.",
+      "no_memory_pass": true,
+      "seeded_top1": "Deploy exponential backoff with jitter on the payment provider client and cap retries to a small number (e.g., 3).",
+      "seeded_pass": true,
+      "after_feedback_top1": "Deploy exponential backoff with jitter and cap retries (e.g., max 3 attempts).",
+      "after_feedback_pass": true
+    },
+    {
+      "id": "search-wildcard",
+      "alert": "Product search taking over 5s per query and pinning cluster CPUs",
+      "expected": "Disable the feature flag and rate limit wildcard queries",
+      "no_memory_top1": "Collect and examine slow query logs from the search service",
+      "no_memory_pass": false,
+      "seeded_top1": "Disable the autocomplete feature flag to stop the leading\u2011wildcard queries",
+      "seeded_pass": true,
+      "after_feedback_top1": "Disable the autocomplete feature flag",
+      "after_feedback_pass": true
+    },
+    {
+      "id": "checkout-analytics",
+      "alert": "Checkout throwing 500s while primary Postgres CPU is pegged near 100%",
+      "expected": "Kill the analytics job, move it to the read replica, reschedule off-peak",
+      "no_memory_top1": "Query pg_stat_statements and pg_stat_activity to identify the top CPU\u2011consuming queries.",
+      "no_memory_pass": false,
+      "seeded_top1": "Identify and stop any long\u2011running analytics/ETL jobs on the primary, move them to a read replica, and reschedule to off\u2011peak hours",
+      "seeded_pass": true,
+      "after_feedback_top1": "Check recent schema migrations for dropped indexes; if promo_code_idx is missing, recreate it and run ANALYZE.",
+      "after_feedback_pass": false
+    }
+  ]
+}

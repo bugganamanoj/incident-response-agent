@@ -1,0 +1,20 @@
+{
+  "receiver": "incident-response-agent",
+  "status": "firing",
+  "alerts": [
+    {
+      "status": "firing",
+      "labels": {
+        "alertname": "HighErrorRate5xx",
+        "service": "orders-service",
+        "severity": "critical",
+        "env": "production",
+        "cluster": "ap-south-1"
+      },
+      "annotations": {
+        "summary": "Orders service 5xx error rate above 25%, database connections maxed out",
+        "description": "Postgres connection pool at 100% utilization for 5m on orders-service."
+      }
+    }
+  ]
+}

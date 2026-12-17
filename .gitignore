@@ -1,2 +1,5 @@
 .env
 __pycache__/
+.demo_loaded_*
+PROJECT_CHEATSHEET.pdf
+PROJECT_QA_GUIDE.pdf
