@@ -20,3 +20,14 @@ def store_incident(text: str):
 def recall_similar(query: str):
     """Search memory for similar incidents."""
     return client.recall(bank_id=BANK_ID, query=query)
+
+def store_feedback(alert: str, fix: str, worked: bool, notes: str = ""):
+    """Save an engineer's verdict on a suggested fix."""
+    verdict = "WORKED" if worked else "FAILED"
+    text = (
+        f"Engineer feedback: for the alert '{alert}', the suggested fix "
+        f"'{fix}' {verdict}."
+    )
+    if notes:
+        text += f" Engineer notes: {notes}."
+    return client.retain(bank_id=BANK_ID, content=text)

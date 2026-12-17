@@ -1,0 +1,178 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Incident Response Agent</title>
+<style>
+  :root { --bg:#0f1419; --card:#1a2129; --line:#2b3641; --text:#e6edf3; --muted:#8b98a5;
+          --accent:#4c9aff; --good:#3fb950; --bad:#f85149; --warn:#d29922; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text);
+         font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; line-height:1.5; }
+  .wrap { max-width:1100px; margin:0 auto; padding:24px 16px 60px; }
+  h1 { margin:0 0 4px; font-size:26px; }
+  .sub { color:var(--muted); margin-bottom:20px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:16px; margin-bottom:16px; }
+  textarea { width:100%; min-height:80px; background:var(--bg); color:var(--text);
+             border:1px solid var(--line); border-radius:8px; padding:10px; font:inherit; resize:vertical; }
+  button { cursor:pointer; border:1px solid var(--line); background:var(--bg); color:var(--text);
+           border-radius:8px; padding:8px 14px; font:inherit; }
+  button:hover { border-color:var(--accent); }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#fff; font-weight:600; }
+  button:disabled { opacity:.5; cursor:wait; }
+  .examples { margin-top:10px; display:flex; flex-wrap:wrap; gap:8px; }
+  .examples button { font-size:13px; color:var(--muted); }
+  .grid { display:grid; grid-template-columns:2fr 1fr; gap:16px; }
+  @media (max-width:800px) { .grid { grid-template-columns:1fr; } }
+  h2 { font-size:16px; margin:0 0 10px; }
+  .badge { display:inline-block; padding:2px 10px; border-radius:99px; font-size:13px; font-weight:600; }
+  .high { background:#12351d; color:var(--good); }
+  .medium { background:#3a2e0f; color:var(--warn); }
+  .low { background:#3b1618; color:var(--bad); }
+  .fix { border:1px solid var(--line); border-radius:8px; padding:12px; margin-bottom:10px; }
+  .fix .step { font-weight:600; }
+  .fix .meta { color:var(--muted); font-size:13px; margin-top:4px; }
+  .fix .actions { margin-top:10px; display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+  .fix input { flex:1; min-width:160px; background:var(--bg); color:var(--text);
+               border:1px solid var(--line); border-radius:8px; padding:7px 10px; font:inherit; }
+  .worked { color:var(--good); } .failed { color:var(--bad); }
+  .avoid li { color:var(--bad); }
+  .mem li { color:var(--muted); font-size:13px; margin-bottom:6px; }
+  ul { margin:0; padding-left:18px; }
+  .saved { color:var(--good); font-size:14px; }
+  .err { color:var(--bad); }
+  .hidden { display:none; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Incident Response Agent</h1>
+  <div class="sub">An on-call assistant that remembers every past incident and learns from your feedback.</div>
+
+  <div class="card">
+    <textarea id="alert" placeholder="Paste an alert, e.g. Checkout API returning 500 errors, database CPU at 98%"></textarea>
+    <div style="margin-top:10px">
+      <button class="primary" id="go">Analyze alert</button>
+      <span id="status" class="sub" style="margin-left:10px"></span>
+    </div>
+    <div class="examples" id="examples"></div>
+  </div>
+
+  <div id="result" class="hidden">
+    <div class="grid">
+      <div>
+        <div class="card">
+          <h2>Likely cause <span id="conf" class="badge"></span></h2>
+          <div id="cause"></div>
+        </div>
+        <div class="card">
+          <h2>Suggested fixes (ranked)</h2>
+          <div id="fixes"></div>
+        </div>
+        <div class="card" id="avoidCard">
+          <h2>Avoid</h2>
+          <ul class="avoid" id="avoid"></ul>
+        </div>
+      </div>
+      <div class="card">
+        <h2>Memories recalled</h2>
+        <ul class="mem" id="mem"></ul>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+const EXAMPLES = [
+  "Checkout API returning 500 errors, database CPU at 98%",
+  "Orders service throwing 500s, database connections maxed out",
+  "Users see browser security warnings on our website",
+  "Pods keep restarting with OOMKilled"
+];
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? "").replace(/[&<>"']/g,
+  c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+
+let currentAlert = "";
+
+EXAMPLES.forEach(t => {
+  const b = document.createElement("button");
+  b.textContent = t;
+  b.onclick = () => { $("alert").value = t; };
+  $("examples").appendChild(b);
+});
+
+$("go").onclick = async () => {
+  const alert = $("alert").value.trim();
+  if (!alert) return;
+  currentAlert = alert;
+  $("go").disabled = true;
+  $("status").textContent = "Recalling memories and thinking...";
+  try {
+    const r = await fetch("/alert", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({alert})
+    });
+    if (!r.ok) throw new Error("Server error " + r.status);
+    render(await r.json());
+    $("status").textContent = "";
+  } catch (e) {
+    $("status").innerHTML = '<span class="err">' + esc(e.message) + '</span>';
+  }
+  $("go").disabled = false;
+};
+
+function render(d) {
+  $("result").classList.remove("hidden");
+  $("cause").textContent = d.likely_cause || "";
+  const conf = (d.confidence || "low").toLowerCase().split(" ")[0];
+  $("conf").textContent = conf + " confidence";
+  $("conf").className = "badge " + (["high","medium","low"].includes(conf) ? conf : "low");
+
+  $("fixes").innerHTML = "";
+  (d.ranked_fixes || []).forEach((f, i) => {
+    const div = document.createElement("div");
+    div.className = "fix";
+    div.innerHTML =
+      '<div class="step">' + (i + 1) + '. ' + esc(f.step) + '</div>' +
+      '<div class="meta">Why: ' + esc(f.why) + '</div>' +
+      '<div class="meta">Source: ' + esc(f.based_on) + '</div>' +
+      '<div class="actions">' +
+        '<input placeholder="Optional notes (what actually happened)">' +
+        '<button class="ok">Fix worked</button>' +
+        '<button class="no">Fix failed</button>' +
+        '<span class="saved"></span>' +
+      '</div>';
+    const notes = div.querySelector("input");
+    const msg = div.querySelector(".saved");
+    const send = async worked => {
+      msg.textContent = "Saving...";
+      try {
+        const r = await fetch("/feedback", {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({alert: currentAlert, fix: f.step, worked, notes: notes.value})
+        });
+        if (!r.ok) throw new Error();
+        msg.innerHTML = worked
+          ? '<span class="worked">Saved: marked as worked</span>'
+          : '<span class="failed">Saved: marked as failed</span>';
+      } catch (e) { msg.innerHTML = '<span class="err">Could not save</span>'; }
+    };
+    div.querySelector(".ok").onclick = () => send(true);
+    div.querySelector(".no").onclick = () => send(false);
+    $("fixes").appendChild(div);
+  });
+  if (!(d.ranked_fixes || []).length)
+    $("fixes").textContent = "No fixes suggested." + (d.error ? " (" + d.error + ")" : "");
+
+  const avoid = d.avoid || [];
+  $("avoidCard").classList.toggle("hidden", !avoid.length);
+  $("avoid").innerHTML = avoid.map(a => "<li>" + esc(a) + "</li>").join("");
+  $("mem").innerHTML = (d.memories_used || []).map(m => "<li>" + esc(m) + "</li>").join("");
+}
+</script>
+</body>
+</html>

@@ -17,6 +17,9 @@ SYSTEM_PROMPT = """You are an incident response assistant for on-call engineers.
 You are given a new alert and notes about similar PAST incidents from memory.
 Use ONLY the past incidents provided. Pay close attention to fixes that FAILED
 or only helped temporarily, and do not recommend them as the main fix.
+Memories that say "Engineer feedback" are verdicts from real engineers on earlier suggestions.
+Feedback is the most reliable evidence: rank fixes that WORKED higher, and put fixes that FAILED
+in "avoid". When feedback conflicts with an older incident, trust the feedback.
 Reply with ONLY valid JSON in exactly this shape:
 {
   "likely_cause": "short explanation",
@@ -29,12 +32,20 @@ Reply with ONLY valid JSON in exactly this shape:
 If the past incidents are not clearly relevant, say so and set confidence to low."""
 
 
-def get_past_incidents(alert: str, limit: int = 10) -> list[str]:
-    """Recall from Hindsight, remove repeats, keep the top few."""
-    result = recall_similar(alert)
+def _clean(text: str) -> str:
+    text = text.split(" | ")[0].strip()
+    text = re.sub(r"\s+on \d{4}-\d{2}-\d{2}", "", text)
+    return text.rstrip(".")
+
+
+def get_past_incidents(alert: str, limit: int = 12) -> list[str]:
+    """Recall incidents plus engineer feedback, remove repeats."""
+    results = list(recall_similar(alert).results)
+    results += list(recall_similar(f"engineer feedback worked failed fix for: {alert}").results)
+
     seen, items = set(), []
-    for r in result.results:
-        text = r.text.split(" | ")[0].strip()
+    for r in results:
+        text = _clean(r.text)
         key = text.lower()
         if key in seen:
             continue
@@ -43,7 +54,6 @@ def get_past_incidents(alert: str, limit: int = 10) -> list[str]:
         if len(items) >= limit:
             break
     return items
-
 
 def parse_json(text: str) -> dict:
     try:
